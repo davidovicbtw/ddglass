@@ -1,0 +1,388 @@
+#!/usr/bin/env python3
+"""ddglass-glass - HyprGlass + window look settings (single source of truth for the settings app).
+
+State:   ~/.config/ddglass/glass.json     {"base","theme","perf","values":{key:val},"apps":{class:bool}}
+Output:  ~/.config/ddglass/glass.lua      generated; rules.lua dofile()s it (pcall) so settings survive `hyprctl reload`
+Profiles: ~/.config/ddglass/glass-profiles/*.json  {"base","perf","values"}
+
+  schema-json                      schema + current values + profiles (read by the settings app)
+  set k=v ...                      validate, persist, apply live        (app.<class>=true|false edits per-app glass)
+  live k=v ...                     apply live on top of the saved state, nothing written (Cancel = `apply`)
+  apply | apply-hypr               re-apply the saved state (everything | only the window/Hyprland part)
+  reset [key ...]                  drop overrides (all if none)
+  perf on|off                      one-click performance mode
+  profile list|show|load|save|delete|rename NAME [...]
+  demo start|stop                  floating demo window that shows the real glass while settings are open
+Every value is validated and clamped; a bad value is ignored and never reaches Hyprland.
+"""
+import json, os, re, subprocess, sys
+
+HOME = os.path.expanduser("~")
+DIR = f"{HOME}/.config/ddglass"
+STATE = f"{DIR}/glass.json"
+LUA = f"{DIR}/glass.lua"
+PROFILES = f"{DIR}/glass-profiles"
+NAMESPACES = ["ddglass-bar", "ddglass-launcher", "ddglass-toasts", "ddglass-power", "ddglass-wallpaper", "ddglass-clipboard", "ddglass-osd"]
+BASES = ["liquid", "clear", "subtle", "glass", "pomme", "high_contrast"]
+DEFAULT_APPS = {"kitty": True}
+
+# key: (kind, default, min, max, scope, group, cost, label, hint)
+# scope: preset (HyprGlass preset value) | glass (hg.config table) | hypr (hl.config)
+P = "preset"
+S = {
+    # Blur
+    "blur_strength":        ("float", 0.4, 0, 5, P, "Blur", "med", "Blur strength", "radius scale; 0 = clear glass"),
+    "blur_iterations":      ("int", 1, 1, 5, P, "Blur", "high", "Blur passes", "each pass costs GPU time"),
+    # Refraction
+    "refraction_strength":  ("float", 4.0, 0, 8, P, "Refraction", "low", "Refraction", "edge bend"),
+    "refraction_flow":      ("float", 0.0, 0, 1, P, "Refraction", "low", "Flow", "0 toward centre, 1 along edges"),
+    "refraction_spread":    ("float", 1.0, 0, 1, P, "Refraction", "low", "Spread", "1 whole window, 0 rim only"),
+    "chromatic_aberration": ("float", 0.2, 0, 1, P, "Refraction", "low", "Dispersion", "rainbow fringe at edges"),
+    "lens_distortion":      ("float", 0.0, 0, 1, P, "Refraction", "low", "Dome", "centre magnification"),
+    # Edge & bevel
+    "edge_thickness":       ("float", 0.1, 0, 0.15, P, "Edge & Bevel", "low", "Edge width", "fraction of the smaller side"),
+    "edge_thickness_px":    ("float", 0.0, 0, 60, P, "Edge & Bevel", "low", "Edge width (px)", "0 = use fraction"),
+    "edge_height":          ("float", 0.0, 0, 60, P, "Edge & Bevel", "low", "Lens edge height", "0 = soft edge"),
+    "fresnel_strength":     ("float", 0.7, 0, 1, P, "Edge & Bevel", "low", "Edge glow", ""),
+    "fresnel_reflection":   ("float", 0.0, 0, 1, P, "Edge & Bevel", "low", "Edge reflection", "needs lens edge height"),
+    "fresnel_tint":         ("float", 0.0, 0, 1, P, "Edge & Bevel", "low", "Glow tint", "0 white, 1 background colours"),
+    "bevel_strength":       ("float", 0.6, 0, 1, P, "Edge & Bevel", "low", "Bevel", "lit line along the edge"),
+    "bevel_size":           ("float", 3.0, 0, 20, P, "Edge & Bevel", "low", "Bevel width (px)", ""),
+    "bevel_color":          ("color", "#ffffff00", 0, 0, P, "Edge & Bevel", "low", "Bevel colour", "alpha = how much it replaces white"),
+    "bevel_tint":           ("float", 0.0, 0, 1, P, "Edge & Bevel", "low", "Bevel tint", ""),
+    "bevel_angle":          ("float", 315.0, 0, 360, P, "Edge & Bevel", "low", "Bevel light angle", "degrees, clockwise from top"),
+    "bevel_shadow":         ("float", 0.0, 0, 1, P, "Edge & Bevel", "low", "Bevel shadow", ""),
+    "specular_strength":    ("float", 0.9, 0, 1, P, "Edge & Bevel", "low", "Highlight", ""),
+    "specular_angle":       ("float", 0.0, 0, 360, P, "Edge & Bevel", "low", "Highlight angle", "degrees, clockwise from top"),
+    # Light
+    "focus_light":          ("float", 0.6, 0, 1, P, "Light", "low", "Focus light", "lights the active window's edge"),
+    "focus_light_color":    ("color", "#bfe4ff40", 0, 0, P, "Light", "low", "Focus light colour", ""),
+    # Colour
+    "tint_color":           ("color", "#ffffff10", 0, 0, P, "Colour", "low", "Tint", "alpha = tint strength"),
+    "glass_opacity":        ("float", 1.0, 0, 1, P, "Colour", "low", "Glass opacity", ""),
+    "brightness":           ("float", 1.0, 0.3, 1.6, P, "Colour", "low", "Brightness", ""),
+    "contrast":             ("float", 0.9, 0.3, 1.6, P, "Colour", "low", "Contrast", ""),
+    "saturation":           ("float", 1.0, 0, 1.6, P, "Colour", "low", "Saturation", ""),
+    "vibrancy":             ("float", 0.15, 0, 1, P, "Colour", "low", "Vibrancy", ""),
+    "adaptive_dim":         ("float", 0.0, 0, 2, P, "Colour", "low", "Dim bright areas", ""),
+    "adaptive_boost":       ("float", 0.0, 0, 2, P, "Colour", "low", "Lift dark areas", ""),
+    # Frost / X-ray / Noise
+    "frost":                ("float", 0.0, 0, 1, P, "Frost, X-ray, Noise", "med", "Frost", "blurs more where windows are behind"),
+    "frost_blur":           ("float", 3.0, 0.5, 10, P, "Frost, X-ray, Noise", "med", "Frost blur", "needs frost"),
+    "xray":                 ("bool", False, 0, 0, P, "Frost, X-ray, Noise", "med", "X-ray", "show only the wallpaper through the glass"),
+    "noise_strength":       ("float", 0.0, 0, 1, P, "Frost, X-ray, Noise", "low", "Grain", "frosted noise"),
+    # Layers / windows
+    "layers_live_resample":  ("bool", False, 0, 0, "glass", "Layers & Cache", "high", "Layers: live resample", "re-render shell glass when the background moves"),
+    "layers_mask_threshold": ("float", 0.05, 0, 1, "glass", "Layers & Cache", "low", "Layer mask threshold", "alpha cutoff, hides shadows"),
+    "layers_mask_mode":      ("choice", "auto", ("auto", "region", "alpha", "contour"), 0, "glass", "Layers & Cache", "low", "Layer mask mode", ""),
+    "layers_mask_feather":   ("float", 0.0, 0, 1, "glass", "Layers & Cache", "low", "Layer soft edge", ""),
+    "windows_live_resample": ("bool", False, 0, 0, "glass", "Layers & Cache", "high", "Windows: live resample", "re-render window glass when the background moves"),
+    "windows_background_cache": ("bool", True, 0, 0, "glass", "Layers & Cache", "low", "Window background cache", "off = re-sample every frame (slower)"),
+    # Windows (Hyprland)
+    "rounding":       ("int", 24, 0, 48, "hypr", "Shape", "low", "Corner radius", ""),
+    "rounding_power": ("float", 3.0, 2, 4, "hypr", "Shape", "low", "Corner squircle", "2 = circle, higher = squarer"),
+    "gaps_in":        ("int", 6, 0, 40, "hypr", "Gaps & Border", "low", "Inner gap", ""),
+    "gaps_out":       ("int", 10, 0, 60, "hypr", "Gaps & Border", "low", "Outer gap", ""),
+    "border_size":    ("int", 0, 0, 8, "hypr", "Gaps & Border", "low", "Border width", "0 keeps glass borderless"),
+    "border_color":   ("color", "#00000000", 0, 0, "hypr", "Gaps & Border", "low", "Border colour", ""),
+    "blur_size":      ("int", 10, 1, 30, "hypr", "Hyprland blur", "med", "Blur size", "non-glass windows and layers"),
+    "blur_passes":    ("int", 4, 1, 8, "hypr", "Hyprland blur", "high", "Blur passes", ""),
+    "anim_speed":     ("float", 7.0, 1, 20, "hypr", "Animation", "low", "Workspace slide speed", "lower is faster; 7 avoids the glass stutter"),
+}
+CHOICE_META = {"theme": ("dark", ("dark", "light")), "base": ("liquid", BASES)}
+
+TR = {
+    "blur_strength": "Arkadaki görüntüyü ne kadar bulanıklaştıracağı. 0 = tamamen şeffaf cam.",
+    "blur_iterations": "Bulanıklık geçiş sayısı. Arttıkça daha yumuşak ama GPU'yu daha çok yorar.",
+    "refraction_strength": "Kenarlarda ışığın kırılma (bükülme) miktarı.",
+    "refraction_flow": "Kırılmanın yönü: 0 pencere merkezine, 1 kenar boyunca.",
+    "refraction_spread": "Bükülmenin ne kadar içeri uzandığı. 0 = yalnızca dar bir kenar şeridi.",
+    "chromatic_aberration": "Kenarlarda gökkuşağı renk ayrışması (prizma etkisi).",
+    "lens_distortion": "Merkezde hafif büyüteç (kubbe) etkisi.",
+    "edge_thickness": "Cam kenarın genişliği, pencerenin kısa kenarına oranı (fraction). Büyük pencere = geniş kenar.",
+    "edge_thickness_px": "Kenar genişliğini piksel olarak sabitler. 0 ise yukarıdaki oran kullanılır.",
+    "edge_height": "Kenarı gerçek bir mercek gibi keskin büker. 0 = yumuşak kenar.",
+    "fresnel_strength": "Kenar boyunca parlayan ışık hattının gücü.",
+    "fresnel_reflection": "Mercek kenarının çevreyi yansıtması. Mercek yüksekliği 0'dan büyük olmalı.",
+    "fresnel_tint": "Kenar parıltısının rengi: 0 beyaz, 1 arkadaki renkler.",
+    "bevel_strength": "Cam kenar boyunca ince aydınlık çizgi, şık bir çerçeve gibi.",
+    "bevel_size": "Bevel çizgisinin kalınlığı (piksel).",
+    "bevel_color": "Bevel rengi. Alfa (son iki hane) beyazın yerini ne kadar alacağını belirler.",
+    "bevel_tint": "Bevel rengini arkadaki renklere ne kadar yaklaştıracağı.",
+    "bevel_angle": "Bevel ışığının geldiği yön (derece, yukarıdan saat yönünde).",
+    "bevel_shadow": "Işığın tersindeki kenarın ne kadar kararacağı.",
+    "specular_strength": "Parlak yansıma (ışık lekesi) şiddeti.",
+    "specular_angle": "Yansımanın geldiği açı (derece).",
+    "focus_light": "Aktif pencerenin cam kenarını aydınlatır.",
+    "focus_light_color": "Odak ışığının rengi.",
+    "tint_color": "Camın renk tonu. Son iki hane (alfa) ton gücüdür.",
+    "glass_opacity": "Genel cam opaklığı.",
+    "brightness": "Parlaklık çarpanı.",
+    "contrast": "Kontrast (orta tona göre).",
+    "saturation": "Renk doygunluğu. 0 = siyah-beyaz.",
+    "vibrancy": "Soluk renkleri seçici olarak canlandırır.",
+    "adaptive_dim": "Arkası çok parlaksa camı karartır, yazılar okunaklı kalır.",
+    "adaptive_boost": "Arkası çok karanlıksa camı aydınlatır.",
+    "frost": "Arkasında başka pencere varken cam buzlanır, duvar kâğıdı üstünde net kalır.",
+    "frost_blur": "Buzlanma devredeyken eklenen ek bulanıklık.",
+    "xray": "Camdan yalnızca duvar kâğıdı görünür, alttaki pencereler gizlenir.",
+    "noise_strength": "Buzlu cam hissi veren ince tanecik.",
+    "layers_live_resample": "Panel camları, arkadaki görüntü değişince (video gibi) yeniden çizilir. GPU'yu yorar.",
+    "layers_mask_threshold": "Gölgelerin cam sayılmaması için alfa eşiği.",
+    "layers_mask_mode": "Panel camının nereye uygulanacağı: auto, region, alpha, contour.",
+    "layers_mask_feather": "Yuvarlak köşelerde camın yumuşak geçişi.",
+    "windows_live_resample": "Pencere camı, arka plan değişince yeniden çizilir. GPU'yu yorar.",
+    "windows_background_cache": "Arka planı önbelleğe alır, her karede yeniden örneklemez. Açık kalması önerilir.",
+    "rounding": "Pencere köşe yarıçapı.",
+    "rounding_power": "2 = tam daire köşe, yüksek değer = iOS tarzı squircle.",
+    "gaps_in": "Pencereler arası boşluk.",
+    "gaps_out": "Pencere ile ekran kenarı arası boşluk.",
+    "border_size": "Pencere çerçeve kalınlığı. 0 = camla uyumlu, çerçevesiz.",
+    "border_color": "Çerçeve rengi.",
+    "blur_size": "Hyprland blur yarıçapı (cam olmayan pencereler ve paneller için).",
+    "blur_passes": "Hyprland blur geçişi. Yüksek = daha yumuşak ama daha ağır.",
+    "anim_speed": "Çalışma alanı kayma hızı. Düşük = hızlı. 7 camda takılmayı önler.",
+    "theme": "Cam teması: koyu veya açık.",
+    "base": "Dokunmadığın ayarlar bu hazır stile uyar.",
+    "perf": "Tek tıkla hafif mod: blur 0, buzlanma / x-ray / tanecik kapalı, canlı yenileme yok.",
+}
+# shown under "Advanced" in the settings app
+ADV = {"blur_iterations", "refraction_flow", "refraction_spread", "lens_distortion", "edge_thickness", "edge_thickness_px", "fresnel_tint", "fresnel_reflection",
+       "bevel_size", "bevel_color", "bevel_tint", "bevel_angle", "bevel_shadow", "specular_angle", "focus_light_color", "contrast", "vibrancy", "adaptive_dim", "adaptive_boost",
+       "frost_blur", "layers_live_resample", "layers_mask_threshold", "layers_mask_mode", "layers_mask_feather", "windows_live_resample", "windows_background_cache",
+       "rounding_power", "border_color", "blur_size", "blur_passes", "anim_speed"}
+
+BUILTIN = {
+    "Clear": {"base": "liquid", "values": {"blur_strength": 0.0, "refraction_strength": 3.0, "chromatic_aberration": 0.1, "edge_height": 24, "edge_thickness_px": 18, "fresnel_reflection": 0.3, "bevel_strength": 0.5}},
+    "Frosted": {"base": "liquid", "values": {"blur_strength": 2.0, "blur_iterations": 2, "noise_strength": 0.3, "refraction_strength": 1.5, "chromatic_aberration": 0.05, "fresnel_strength": 0.5, "bevel_strength": 0.3, "tint_color": "#ffffff22"}},
+    "Apple": {"base": "pomme", "values": {}},
+    "Performance": {"base": "liquid", "perf": True, "values": {}},
+}
+
+def dflt(k): return S[k][1]
+
+def clamp(k, v):
+    """validated value or raise ValueError"""
+    kind, d, lo, hi = S[k][:4]
+    if kind == "bool":
+        if isinstance(v, bool): return v
+        if str(v).lower() in ("1", "true", "on", "yes"): return True
+        if str(v).lower() in ("0", "false", "off", "no"): return False
+        raise ValueError(k)
+    if kind == "choice":
+        if v in lo: return v
+        raise ValueError(k)
+    if kind == "color":
+        v = str(v)
+        if re.fullmatch(r"#[0-9a-fA-F]{8}", v): return v.lower()
+        if re.fullmatch(r"#[0-9a-fA-F]{6}", v): return v.lower() + "ff"
+        raise ValueError(k)
+    f = float(v)
+    if f != f or f in (float("inf"), float("-inf")): raise ValueError(k)
+    f = max(lo, min(hi, f))
+    return int(round(f)) if kind == "int" else round(f, 4)
+
+def load():
+    try: d = json.load(open(STATE))
+    except Exception: d = {}
+    if not isinstance(d, dict): d = {}
+    vals = {}
+    for k, v in (d.get("values") or {}).items():
+        if k in S:
+            try: vals[k] = clamp(k, v)
+            except Exception: pass
+    apps = {c: bool(b) for c, b in (d.get("apps") or DEFAULT_APPS).items() if re.fullmatch(r"[A-Za-z0-9_.\-]{1,64}", str(c))}
+    base = d.get("base") if d.get("base") in BASES else "liquid"
+    theme = d.get("theme") if d.get("theme") in ("dark", "light") else "dark"
+    return {"base": base, "theme": theme, "perf": bool(d.get("perf")), "values": vals, "apps": apps}
+
+def save(st):
+    os.makedirs(DIR, exist_ok=True)
+    tmp = STATE + ".tmp"
+    json.dump(st, open(tmp, "w"), indent=2)
+    os.replace(tmp, STATE)
+
+def merge(st, kv):
+    """apply key=value pairs onto a state copy; returns (state, ignored)"""
+    st = json.loads(json.dumps(st)); bad = []
+    for k, v in kv.items():
+        try:
+            if k.startswith("app."):
+                c = k[4:]
+                if not re.fullmatch(r"[A-Za-z0-9_.\-]{1,64}", c): raise ValueError(k)
+                st["apps"][c] = clamp("xray", v)   # bool parser
+            elif k == "perf": st["perf"] = clamp("xray", v)
+            elif k == "theme" or k == "base":
+                if v not in CHOICE_META[k][1]: raise ValueError(k)
+                st[k] = v
+            elif k in S: st["values"][k] = clamp(k, v)
+            else: raise ValueError(k)
+        except Exception: bad.append(k)
+    return st, bad
+
+# ---------------------------------------------------------------- Lua generation
+def num(v):
+    return repr(float(v)) if isinstance(v, float) else str(int(v))
+
+def lval(k, v):
+    kind = S[k][0]
+    if kind == "color": return "0x" + v[1:].upper()
+    if kind == "bool": return ("1" if v else "0") if k == "xray" else ("true" if v else "false")
+    if kind == "choice": return '"%s"' % v
+    return num(v)
+
+def effective(st):
+    """values after performance mode is applied"""
+    v = dict(st["values"])
+    if st["perf"]:
+        v.update({"blur_strength": 0.0, "blur_iterations": 1, "frost": 0.0, "xray": False, "noise_strength": 0.0,
+                  "layers_live_resample": False, "windows_live_resample": False})
+        v["blur_passes"] = 1; v["blur_size"] = 3
+    return v
+
+def build(st, part="all"):
+    v = effective(st)
+    g = lambda k: v.get(k, dflt(k))
+    L = []
+    if part in ("all", "glass"):
+        L.append("if hl.plugin.hyprglass then local hg = hl.plugin.hyprglass")
+        pv = ["inherits = %s" % '"%s"' % st["base"]]
+        pv += ["%s = %s" % (k, lval(k, x)) for k, x in v.items() if S[k][4] == "preset"]
+        L.append('hg.preset("ddcustom", {%s})' % ", ".join(pv))
+        L.append('hg.config({default_theme = "%s", default_preset = "ddcustom", layers = {enabled = true, live_resample = %s, mask_threshold = %s, mask_mode = "%s", mask_feather = %s}, windows = {live_resample = %s, background_cache = %s}})' % (
+            st["theme"], lval("layers_live_resample", g("layers_live_resample")), num(g("layers_mask_threshold")), g("layers_mask_mode"), num(g("layers_mask_feather")),
+            lval("windows_live_resample", g("windows_live_resample")), lval("windows_background_cache", g("windows_background_cache"))))
+        L.append("for _, ns in ipairs({%s}) do hg.layer(ns, {preset = \"ddcustom\", mask_threshold = %s}) end" % (", ".join('"%s"' % n for n in NAMESPACES), num(g("layers_mask_threshold"))))
+        L.append("end")
+    if part in ("all", "hypr"):
+        bc = g("border_color")[1:]
+        rgba = "rgba(%s)" % bc
+        L.append("hl.config({decoration = {rounding = %s, rounding_power = %s, blur = {size = %s, passes = %s}}, general = {gaps_in = %s, gaps_out = %s, border_size = %s, col = {active_border = \"%s\", inactive_border = \"%s\"}}})" % (
+            num(g("rounding")), num(g("rounding_power")), num(g("blur_size")), num(g("blur_passes")), num(g("gaps_in")), num(g("gaps_out")), num(g("border_size")), rgba, rgba))
+        sp = num(g("anim_speed"))
+        for leaf in ("workspaces", "workspacesIn", "workspacesOut"):
+            L.append('hl.animation({leaf = "%s", enabled = true, speed = %s, bezier = "softOut", style = "slide"})' % (leaf, sp))
+    return "\n".join(L)
+
+def build_apps(st):
+    L = []
+    for c, on in sorted(st["apps"].items()):
+        rx = c.replace(".", "\\\\.")   # class is validated to [A-Za-z0-9_.-]; the Lua string carries the regex \.
+        L.append('hl.window_rule({match = {class = "^(%s)$"}, tag = "%shyprglass_disabled"})' % (rx, "-" if on else "+"))
+        if on: L.append('hl.window_rule({match = {class = "^(%s)$"}, no_blur = true})' % rx)
+    return "\n".join(L)
+
+def eval_lua(code):
+    r = subprocess.run(["hyprctl", "eval", code], capture_output=True, text=True)
+    return r.returncode == 0
+
+def write_lua(st):
+    os.makedirs(DIR, exist_ok=True)
+    # rules.lua is shared by every rice: glass + per-app rules are harmless there, but rounding / gaps / border only belong to ddglass
+    guard = ('local f = io.open(os.getenv("HOME") .. "/.config/dd/active"); local act = f and f:read("*l") or ""; if f then f:close() end\n'
+             'if act == "ddglass" then\n' + build(st, "hypr") + "\nend\n")
+    body = "-- generated by ddglass-glass (edit with the ddglass settings app or `ddglass-glass set ...`); safe to delete\n" + build(st, "glass") + "\n" + build_apps(st) + "\n" + guard
+    tmp = LUA + ".tmp"
+    open(tmp, "w").write(body); os.replace(tmp, LUA)
+
+def apply(st, persist=True):
+    if persist: save(st); write_lua(st)
+    eval_lua(build(st))
+    eval_lua(build_apps(st))
+
+# ---------------------------------------------------------------- commands
+def all_profiles():
+    out = {n: dict(p, builtin=True) for n, p in BUILTIN.items()}
+    try:
+        for f in sorted(os.listdir(PROFILES)):
+            if f.endswith(".json"):
+                try: out[f[:-5]] = dict(json.load(open(f"{PROFILES}/{f}")), builtin=False)
+                except Exception: pass
+    except FileNotFoundError: pass
+    return out
+
+def pname(n):
+    if not re.fullmatch(r"[A-Za-z0-9 _\-]{1,32}", n or ""): sys.exit("profile name: 1-32 letters, digits, space, - or _")
+    return n
+
+def cmd_schema(_):
+    st = load(); items = []
+    for k, (kind, d, lo, hi, scope, grp, cost, label, hint) in S.items():
+        it = {"key": k, "type": kind, "default": d, "scope": scope, "cat": "Windows" if scope == "hypr" else "Glass", "group": grp, "cost": cost, "label": label, "hint": TR.get(k, hint), "adv": k in ADV, "value": st["values"].get(k, d)}
+        if kind == "choice": it["choices"] = list(lo)
+        elif kind in ("int", "float"): it.update(min=lo, max=hi, step=1 if kind == "int" else (0.01 if hi <= 2 else 0.1 if hi <= 20 else 1))
+        items.append(it)
+    for k, (d, ch) in CHOICE_META.items():
+        items.append({"key": k, "type": "choice", "default": d, "scope": "glass", "cat": "Glass", "group": "Preset & Theme", "cost": "low", "label": "Base preset" if k == "base" else "Theme", "hint": TR[k], "adv": False, "choices": list(ch), "value": st[k]})
+    items.append({"key": "perf", "type": "bool", "default": False, "scope": "glass", "cat": "Glass", "group": "Preset & Theme", "cost": "low", "label": "Performance mode", "hint": TR["perf"], "adv": False, "value": st["perf"]})
+    print(json.dumps({"items": items, "apps": st["apps"], "profiles": [{"name": n, "builtin": p["builtin"]} for n, p in all_profiles().items()]}))
+
+def parse_kv(args):
+    kv = {}
+    for a in args:
+        if "=" not in a: sys.exit("usage: key=value ...")
+        k, v = a.split("=", 1); kv[k] = v
+    return kv
+
+def cmd_set(a, persist=True):
+    st, bad = merge(load(), parse_kv(a))
+    apply(st, persist)
+    for k in bad: print(f"ignored invalid value for {k}", file=sys.stderr)
+
+def cmd_reset(a):
+    st = load()
+    if not a: st = {"base": "liquid", "theme": "dark", "perf": False, "values": {}, "apps": dict(DEFAULT_APPS)}
+    else:
+        for k in a: st["values"].pop(k, None)
+    apply(st)
+
+def cmd_perf(a):
+    st = load(); st["perf"] = (a[:1] == ["on"]); apply(st)
+
+def cmd_profile(a):
+    if not a: sys.exit("usage: profile list|show|load|save|delete|rename NAME ...")
+    op, rest = a[0], a[1:]
+    ps = all_profiles()
+    if op == "list":
+        for n, p in ps.items(): print(n + ("  (built in)" if p["builtin"] else ""))
+    elif op in ("show", "load"):
+        if not rest or rest[0] not in ps: sys.exit("unknown profile")
+        p = ps[rest[0]]
+        if op == "show": print(json.dumps({"base": p.get("base", "liquid"), "perf": bool(p.get("perf")), "values": p.get("values", {})})); return
+        st = load(); st["base"] = p.get("base", "liquid") if p.get("base") in BASES else "liquid"; st["perf"] = bool(p.get("perf")); st["values"] = {}
+        st, _ = merge(st, p.get("values", {})); apply(st)
+    elif op == "save":
+        n = pname(rest[0] if rest else "");
+        if n in BUILTIN: sys.exit("that name is a built-in profile")
+        st, _ = merge(load(), parse_kv(rest[1:]))
+        os.makedirs(PROFILES, exist_ok=True)
+        json.dump({"base": st["base"], "perf": st["perf"], "values": st["values"]}, open(f"{PROFILES}/{n}.json", "w"), indent=2)
+    elif op == "delete":
+        n = pname(rest[0] if rest else "")
+        if n in BUILTIN: sys.exit("built-in profiles cannot be deleted")
+        try: os.remove(f"{PROFILES}/{n}.json")
+        except FileNotFoundError: sys.exit("no such profile")
+    elif op == "rename":
+        if len(rest) != 2: sys.exit("usage: profile rename OLD NEW")
+        o, n = pname(rest[0]), pname(rest[1])
+        if o in BUILTIN or n in BUILTIN or os.path.exists(f"{PROFILES}/{n}.json"): sys.exit("cannot rename to that")
+        os.rename(f"{PROFILES}/{o}.json", f"{PROFILES}/{n}.json")
+    else: sys.exit("usage: profile list|show|load|save|delete|rename")
+
+def cmd_demo(a):
+    if a[:1] == ["stop"]:
+        subprocess.run(["pkill", "-f", "kitty --title ddglass-demo"], capture_output=True); return
+    eval_lua('hl.window_rule({match = {title = "^ddglass-demo$"}, float = true, size = "640 400", center = true})')
+    subprocess.Popen(["kitty", "--title", "ddglass-demo", "sh", "-c", "echo 'ddglass glass demo - move me over other windows'; printf '\\n'; ls --color=always /usr/bin | head -40; sleep 100000"],
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+
+CMDS = {
+    "schema-json": cmd_schema, "set": cmd_set, "live": lambda a: cmd_set(a, False), "reset": cmd_reset, "perf": cmd_perf,
+    "apply": lambda a: apply(load(), False), "apply-hypr": lambda a: eval_lua(build(load(), "hypr")),
+    "profile": cmd_profile, "demo": cmd_demo,
+}
+if __name__ == "__main__":
+    if len(sys.argv) < 2 or sys.argv[1] not in CMDS: print(__doc__); sys.exit(0 if len(sys.argv) < 2 else 1)
+    try: CMDS[sys.argv[1]](sys.argv[2:])
+    except SystemExit: raise
+    except Exception as e: sys.exit(f"ddglass-glass: {e}")

@@ -1,0 +1,60 @@
+#!/bin/sh
+# ddglass-rec <toggle|start|stop|status> [--mic] [--region]
+# Screen recording with gpu-screen-recorder. Saves to ~/Videos/Recordings.
+# Audio follows `ddglass set recAudio=none|output|mic|both`; --mic adds the microphone for this run.
+# State file ($XDG_RUNTIME_DIR/ddglass-rec: "<start epoch>\n<file>") drives the red dot in the notch.
+RT="${XDG_RUNTIME_DIR:-/tmp}"
+STATE="$RT/ddglass-rec"
+DIR="$HOME/Videos/Recordings"
+QS="$HOME/.config/quickshell/ddglass"
+sync_shell() { qs -p "$QS" ipc call ddglass recSync >/dev/null 2>&1; }
+
+CMD="${1:-toggle}"
+[ $# -gt 0 ] && shift
+MIC=""; REGION=""
+for a in "$@"; do
+    case "$a" in --mic) MIC=1 ;; --region) REGION=1 ;; esac
+done
+
+active() { pgrep -x gpu-screen-reco >/dev/null; }   # comm is truncated to 15 chars
+
+case "$CMD" in
+    status) active && echo recording || echo idle; exit 0 ;;
+    stop) active && pkill -INT -x gpu-screen-reco; exit 0 ;;   # the starter process below cleans up
+    toggle) if active; then pkill -INT -x gpu-screen-reco; exit 0; fi ;;
+    start) active && exit 0 ;;
+    *) echo "usage: ddglass-rec <toggle|start|stop|status> [--mic] [--region]" >&2; exit 2 ;;
+esac
+
+command -v gpu-screen-recorder >/dev/null || { notify-send -a Recording "gpu-screen-recorder is not installed"; exit 1; }
+mkdir -p "$DIR"
+F="$DIR/rec-$(date +%Y%m%d-%H%M%S).mp4"
+
+AUDIO=$("$HOME/.local/bin/ddglass" get recAudio 2>/dev/null | sed 's/.*= //')
+[ -n "$MIC" ] && case "$AUDIO" in output|both) AUDIO=both ;; *) AUDIO=mic ;; esac
+case "$AUDIO" in
+    output) set -- -a default_output ;;
+    mic)    set -- -a default_input ;;
+    both)   set -- -a "default_output|default_input" ;;
+    *)      set -- ;;
+esac
+
+if [ -n "$REGION" ]; then
+    G=$(slurp -f '%wx%h+%x+%y') || exit 0
+    set -- -w region -region "$G" "$@"
+else
+    MON=$(hyprctl monitors -j | python3 -c 'import sys,json; print(next(m["name"] for m in json.load(sys.stdin) if m.get("focused")))')
+    set -- -w "$MON" "$@"
+fi
+
+printf '%s\n%s\n' "$(date +%s)" "$F" > "$STATE"
+(sleep 0.7; sync_shell) &   # after the recorder process exists: the shell double-checks with pgrep
+gpu-screen-recorder "$@" -f 60 -o "$F" >"$RT/ddglass-rec.log" 2>&1
+CODE=$?
+rm -f "$STATE"
+sync_shell
+if [ -s "$F" ]; then
+    notify-send -a Recording "Recording saved" "$(basename "$F")"
+else
+    notify-send -a Recording -u critical "Recording failed" "exit $CODE - see $RT/ddglass-rec.log"
+fi

@@ -1,0 +1,46 @@
+#!/usr/bin/env python3
+"""ddglass-weather <city> [C|F]  ->  one JSON line for the weather widget.
+Open-Meteo (no API key). Only the city name you typed in settings is sent (geocoding); coordinates come back and are cached.
+Cache: ~/.cache/ddglass/weather.json (reused for 25 minutes, and as the offline fallback, marked "stale")."""
+import json, os, sys, time, urllib.parse, urllib.request
+
+CACHE = os.path.expanduser("~/.cache/ddglass")
+W, G = f"{CACHE}/weather.json", f"{CACHE}/geo.json"
+city = (sys.argv[1] if len(sys.argv) > 1 else "").strip()
+unit = "F" if (sys.argv[2:3] == ["F"]) else "C"
+
+def out(d): print(json.dumps(d)); sys.exit(0)
+def load(p):
+    try: return json.load(open(p))
+    except Exception: return {}
+def get(url):
+    req = urllib.request.Request(url, headers={"User-Agent": "ddglass-weather"})
+    return json.load(urllib.request.urlopen(req, timeout=8))
+
+if not city: out({"ok": False, "error": "no city"})
+os.makedirs(CACHE, exist_ok=True)
+cached = load(W)
+same = cached.get("key") == f"{city.lower()}|{unit}"
+if same and time.time() - cached.get("at", 0) < 25 * 60:
+    out(dict(cached["data"], stale=False))
+try:
+    geo = load(G)
+    g = geo.get(city.lower())
+    if not g:
+        r = get("https://geocoding-api.open-meteo.com/v1/search?" + urllib.parse.urlencode({"name": city, "count": 1, "language": "en", "format": "json"}))
+        res = (r.get("results") or [None])[0]
+        if not res: out({"ok": False, "error": "city not found"})
+        g = {"lat": res["latitude"], "lon": res["longitude"], "name": res.get("name", city)}
+        geo[city.lower()] = g; json.dump(geo, open(G, "w"))
+    r = get("https://api.open-meteo.com/v1/forecast?" + urllib.parse.urlencode({
+        "latitude": g["lat"], "longitude": g["lon"], "current": "temperature_2m,weather_code,is_day",
+        "daily": "temperature_2m_max,temperature_2m_min", "timezone": "auto", "forecast_days": 1,
+        "temperature_unit": "fahrenheit" if unit == "F" else "celsius"}))
+    data = {"ok": True, "name": g["name"], "temp": round(r["current"]["temperature_2m"]), "code": int(r["current"]["weather_code"]), "day": bool(r["current"].get("is_day", 1)),
+            "hi": round(r["daily"]["temperature_2m_max"][0]), "lo": round(r["daily"]["temperature_2m_min"][0]), "unit": unit}
+    json.dump({"key": f"{city.lower()}|{unit}", "at": time.time(), "data": data}, open(W, "w"))
+    out(dict(data, stale=False))
+except SystemExit: raise
+except Exception as e:
+    if same: out(dict(cached["data"], stale=True))
+    out({"ok": False, "error": "offline"})

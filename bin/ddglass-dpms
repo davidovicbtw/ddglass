@@ -1,0 +1,7 @@
+#!/bin/sh
+# ddglass-dpms <on|off> - used by hypridle (keeps Lua quoting out of hypridle.conf)
+case "$1" in
+    on)  exec hyprctl dispatch 'hl.dsp.dpms({ action = "on" })' ;;
+    off) exec hyprctl dispatch 'hl.dsp.dpms({ action = "off" })' ;;
+    *) echo "usage: ddglass-dpms <on|off>" >&2; exit 2 ;;
+esac

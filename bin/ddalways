@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# ddalways on|off|toggle|status — screen always on, never locks/sleeps, lowest power (for Jarvis)
+D="${XDG_RUNTIME_DIR:-/run/user/$UID}/ddalways"; mkdir -p "$D"
+active() { [ -f "$D/pid" ] && kill -0 "$(cat "$D/pid")" 2>/dev/null; }
+case "${1:-status}" in
+  on)
+    active && { echo "ddalways: already ON"; exit 0; }
+    brightnessctl -m | cut -d, -f3 > "$D/bri"
+    powerprofilesctl get > "$D/prof" 2>/dev/null
+    pkill -x hypridle
+    # block idle, suspend and lid-close suspend while this runs
+    setsid systemd-inhibit --what=idle:sleep:handle-lid-switch --who=ddalways --why="Jarvis always on" sleep infinity >/dev/null 2>&1 &
+    echo $! > "$D/pid"
+    powerprofilesctl set power-saver 2>/dev/null
+    brightnessctl -q set 1
+    "$HOME/.local/bin/ddglass-dpms" on 2>/dev/null
+    echo "ddalways: ON" ;;
+  off)
+    pkill -f "systemd-inhibit --what=idle:sleep:handle-lid-switch --who=ddalways"; rm -f "$D/pid"
+    [ -f "$D/bri" ] && brightnessctl -q set "$(cat "$D/bri")"
+    [ -s "$D/prof" ] && powerprofilesctl set "$(cat "$D/prof")" 2>/dev/null
+    pgrep -x hypridle >/dev/null || { command -v hypridle >/dev/null && setsid hypridle >/dev/null 2>&1 & }
+    echo "ddalways: OFF" ;;
+  toggle) active && exec "$0" off || exec "$0" on ;;
+  *) active && echo on || echo off ;;
+esac

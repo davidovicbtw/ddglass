@@ -1,0 +1,14 @@
+#!/bin/sh
+# ddglass lock screen (Quickshell session lock). Falls back to hyprlock if the shell isn't running.
+pgrep -x hyprlock >/dev/null && exit 0
+QS="$HOME/.config/quickshell/ddglass"
+if qs -p "$QS" ipc call ddglass ping >/dev/null 2>&1; then
+    exec qs -p "$QS" ipc call ddglass lock
+fi
+CONF="$HOME/.config/ddglass/hyprlock.conf"
+[ -f "$CONF" ] || exec hyprlock
+WALL=$(awww query 2>/dev/null | sed -n 's/.*image: //p' | head -1)
+[ -f "$WALL" ] || WALL=$(cat "$HOME/.config/ddglass/wallpaper" 2>/dev/null | head -1)
+OUT="${XDG_RUNTIME_DIR:-/tmp}/ddglass-hyprlock.conf"
+sed "s|__WALLPAPER__|$WALL|" "$CONF" > "$OUT"
+exec hyprlock -c "$OUT"

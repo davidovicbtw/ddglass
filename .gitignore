@@ -1,0 +1,6 @@
+__pycache__/
+*.bak*
+*.pre-*
+*.old
+.qmlls.ini
+.env

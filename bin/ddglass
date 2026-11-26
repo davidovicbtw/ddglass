@@ -1,0 +1,426 @@
+#!/usr/bin/env python3
+"""ddglass - terminal control for the ddglass Quickshell desktop (a single hover-to-grow Dynamic Island)."""
+import json, os, subprocess, sys
+
+HOME = os.path.expanduser("~")
+QML = f"{HOME}/.config/quickshell/ddglass"
+CFG = f"{HOME}/.config/ddglass/settings.json"
+
+SCHEMA = {
+    "accent":        ("str",   "#9fd8ff", "accent colour (hex)"),
+    "opacity":       ("float", 1.0,       "island opacity 0.3-1"),
+    "idleWidth":     ("int",   124,        "collapsed width in px"),
+    "idleHeight":    ("int",   30,        "collapsed height in px"),
+    "openWidth":     ("int",   520,       "expanded width in px"),
+    "openHeight":    ("int",   290,       "expanded height in px"),
+    "topGap":        ("int",   0,         "gap from the top screen edge"),
+    "closeDelay":    ("int",   40,       "ms before the island collapses after the mouse leaves"),
+    "clock24":       ("bool",  True,      "24 hour clock"),
+    "seconds":       ("bool",  False,     "show seconds in the idle clock"),
+    "animations":    ("bool",  True,      "enable animations"),
+    "notifications": ("bool",  True,      "ddglass owns notifications (stops dunst)"),
+    "terminal":      ("str",   "kitty",   "terminal"),
+    "search":        ("str",   "https://www.google.com/search?q=", "launcher web search url (ends in q=)"),
+    "invertScroll":  ("bool",  False,     "flip the scroll / swipe direction used to change pages"),
+    "swipeDistance": ("int",   110,       "touchpad swipe distance (px) for one page - lower is more sensitive"),
+    "liveActivities": ("bool", True,      "show workspace / track / charger changes in the island without hovering"),
+    "sounds":        ("bool",  True,      "play system sounds (notifications, charger, volume, unlock)"),
+    "soundVolume":   ("float", 0.6,       "system sound volume 0-1"),
+    "lockBlur": ("float", 1.0, "lock screen wallpaper blur 0-1"),
+    "lockDim": ("float", 0.18, "lock screen wallpaper darkening 0-0.6"),
+    "lockDate": ("bool", True, "show the date in the lock capsule"),
+    "lockGreeting": ("bool", True, "show the greeting line on the lock screen"),
+    "lockHint": ("bool", True, "show 'TYPE TO UNLOCK'"),
+    "lockSatellites": ("bool", True, "show now playing / notifications / battery pills on the lock screen"),
+    "lockMessage": ("str", '', "custom text instead of the greeting (empty = greeting)"),
+    "lockStyle": ("str", "notch", "lock screen design: notch | minimal | pill"),
+    "launcherStyle": ("str", "fog", "launcher design: fog (wipe the mist) | drop (liquid drop) | classic"),
+    "launcherAnim": ("str", "spring", "launcher open animation: spring | smooth | snappy | elastic | zoom | slide | fade | drift"),
+    "launcherPreset": ("str", "default", "launcher preset (sets style + animation + width): default | compact | wide | big | bouncy | zen | drop | drift"),
+    "launcherWidth": ("int", 540, "launcher width in px (360-800)"),
+    "wallTransition": ("str", "grow", "wallpaper change effect: grow | outer | wipe | wave | fade | center | any | random | left | right | top | bottom | none"),
+    "wallDuration": ("float", 1.0, "wallpaper change effect duration in seconds (0.2-4)"),
+    "lockQuote": ("str", "A bad start isn't a bad finish.", "line at the bottom of the lock screen (empty = none)"),
+    "lockMusic": ("bool", True, "lock screen: show the playing song (cover, title, controls)"),
+    "lockLyrics": ("bool", True, "lock screen: tap the song card for synced lyrics (fetched from lrclib.net: only song title + artist are sent)"),
+    "lockCaps": ("bool", True, "warn when Caps Lock is on while typing the password"),
+    "wallDir":       ("str",   "~/Pictures/Wallpapers", "wallpaper folder"),
+    # phase 1: system basics
+    "notchScreen":   ("str",   "primary", "which monitor gets the notch: primary | all | <output name, e.g. HDMI-A-1>"),
+    "automount":     ("bool",  True,      "mount removable drives automatically and toast about them"),
+    "recAudio":      ("str",   "output",  "screen recording audio: none | output | mic | both"),
+    "idleDim":       ("int",   150,       "seconds idle before the screen dims (0 = never)"),
+    "idleLock":      ("int",   300,       "seconds idle before the screen locks (0 = never)"),
+    "idleDpms":      ("int",   330,       "seconds idle before the display turns off (0 = never)"),
+    "idleSuspend":   ("int",   900,       "seconds idle before suspend (0 = never)"),
+    "nightTemp":     ("int",   4500,      "night light colour temperature in K (1000-6500)"),
+    "nightAuto":     ("bool",  True,      "night light follows the nightStart-nightEnd schedule"),
+    "nightStart":    ("str",   "20:30",   "night light on at HH:MM"),
+    "nightEnd":      ("str",   "07:00",   "night light off at HH:MM"),
+    # settings app: live activities per kind, toast time, DND default
+    "liveWorkspace": ("bool",  True,      "live activity: workspace switch"),
+    "liveMusic":     ("bool",  True,      "live activity: track change"),
+    "liveCharger":   ("bool",  True,      "live activity: charger plugged / unplugged"),
+    "liveRecording": ("bool",  True,      "live activity: red dot + time while recording"),
+    "toastSeconds":  ("float", 4.5,       "how long a notification stays in the notch (1-15 s)"),
+    "dndDefault":    ("bool",  False,     "start with Do not disturb on"),
+    # widgets (lock screen "glass" design) + weather
+    "weatherCity":   ("str",   "",        "city for the weather widget (empty = off). Only the city name goes to open-meteo.com"),
+    "weatherUnit":   ("str",   "C",       "temperature unit: C | F"),
+    "lockWidgetWeather":  ("bool", True,  "glass lock: weather widget"),
+    "lockWidgetBattery":  ("bool", True,  "glass lock: battery widget"),
+    "lockWidgetMedia":    ("bool", True,  "glass lock: now playing widget"),
+    "lockWidgetCalendar": ("bool", True,  "glass lock: calendar widget"),
+    "lockWidgetNotifs":   ("bool", True,  "glass lock: notifications widget"),
+    "lockClockSize":    ("float", 1.0,  "glass lock: clock size 0.5-1.6"),
+    "lockClockStretch": ("float", 1.35, "glass lock: clock height stretch 0.8-2.0 (iOS 26 tall digits)"),
+    "lockClockWeight":  ("int",   700,  "glass lock: clock digit thickness 100-900"),
+    "lockClockGlass":   ("float", 0.55, "glass lock: how solid the glass digits are 0.1-1"),
+    "lockClockRefract": ("float", 0.6,  "glass lock: how strongly the digits bend the wallpaper 0-1"),
+    # ddai assistant (hold the key, talk; Gemini answers in the notch and out loud). Key lives in ~/.config/ddai/env
+    "aiName":      ("str",   "ddai",    "assistant name (it answers to it and uses it about itself)"),
+    "aiGender":    ("str",   "female",  "female | male: sets the voice default and how it talks about itself"),
+    "aiVoice":     ("str",   "auto",    "voice: auto (follows gender) or a Gemini voice name"),
+    "aiSpeak":     ("bool",  True,      "speak the answer aloud"),
+    "aiHoldMs":    ("int",   250,       "how long the key must be held before it listens (ms)"),
+    "aiEyeStyle":  ("str",   "pill",    "eyes: pill | round | soft | sleepy"),
+    "aiEyeColor":  ("str",   "#cfe6ff", "eye colour (hex)"),
+    "aiEyeSize":   ("float", 1.0,       "eye size 0.7-1.5"),
+    "aiLashes":    ("bool",  True,      "eyelashes (only when gender is female)"),
+    "aiActions":   ("bool",  True,      "let the assistant operate the computer (files, browser, clicks); never root, asks before risky steps"),
+    "aiUserName":  ("str",   "",        "what the assistant calls you"),
+    "aiMic":       ("str",   "default", "microphone (a PipeWire source name; `ddai mics` lists them, the setup picks one)"),
+    "aiSetup":     ("bool",  False,     "first-run setup finished (off = the next hold runs the setup)"),
+    "aiIdle":      ("str",   "clock",    "resting notch: eyes | clock"),
+    "aiViz":       ("str",   "bars",    "voice visualiser: bars | dots | wave | off"),
+    "aiVizColor":  ("str",   "#cfe6ff", "visualiser colour (hex)"),
+    "aiBars":      ("int",   14,        "visualiser bars 6-24"),
+    "aiPanel":     ("str",   "normal",  "listening panel size: compact | normal | large"),
+    "aiSpeed":     ("float", 1.0,       "animation speed 0.5-2"),
+    "aiEmotes":    ("bool",  True,      "face expressions (happy, star eyes, hearts ...) when it reacts"),
+    "aiEmoteSecs": ("float", 3.5,       "how long an expression stays 1-10 s"),
+    "aiCards":     ("bool",  True,      "draw explanation cards on the screen (tables, timelines, flows ...)"),
+    "aiCardSecs":  ("int",   1,         "explanation cards vanish this many seconds after everything is said (0 = stay until closed)"),
+    "aiCardMax":   ("int",   4,         "most explanation cards on the screen at once 1-6"),
+    "lockClockY":       ("float", 0.0,  "glass lock: move the clock up/down -0.1..0.2 of the screen height"),
+}
+# allowed values / ranges; anything else is rejected (strings) or clamped (numbers)
+CHOICES = {
+    "aiIdle": ("eyes", "clock"), "aiViz": ("bars", "dots", "wave", "off"), "aiPanel": ("compact", "normal", "large"),
+    "aiGender": ("female", "male"),
+    "aiEyeStyle": ("pill", "round", "soft", "sleepy"),
+    "aiVoice": ('auto', 'Aoede', 'Kore', 'Zephyr', 'Leda', 'Sulafat', 'Autonoe', 'Puck', 'Charon', 'Fenrir', 'Orus', 'Algieba', 'Achird'),
+    "recAudio": ("none", "output", "mic", "both"),
+    "lockStyle": ("notch", "minimal", "pill", "glass"),
+    "weatherUnit": ("C", "F"),
+    "launcherStyle": ("fog", "drop", "classic"),
+    "launcherAnim": ("spring", "smooth", "snappy", "elastic", "zoom", "slide", "fade", "drift"),
+    "launcherPreset": ("default", "compact", "wide", "big", "bouncy", "zen", "drop", "drift"),
+    "wallTransition": ("grow", "outer", "wipe", "wave", "fade", "center", "any", "random", "left", "right", "top", "bottom", "none"),
+}
+# launcher presets: one choice sets several keys (an explicit key in the same `set` still wins)
+PRESETS = {
+    "default": {"launcherStyle": "fog", "launcherAnim": "spring", "launcherWidth": 540},
+    "compact": {"launcherStyle": "classic", "launcherAnim": "snappy", "launcherWidth": 440},
+    "wide":    {"launcherStyle": "fog", "launcherAnim": "smooth", "launcherWidth": 680},
+    "big":     {"launcherStyle": "fog", "launcherAnim": "spring", "launcherWidth": 780},
+    "bouncy":  {"launcherStyle": "fog", "launcherAnim": "elastic", "launcherWidth": 560},
+    "zen":     {"launcherStyle": "classic", "launcherAnim": "fade", "launcherWidth": 500},
+    "drop":    {"launcherStyle": "drop", "launcherAnim": "smooth", "launcherWidth": 540},
+    "drift":   {"launcherStyle": "classic", "launcherAnim": "drift", "launcherWidth": 600},
+}
+RANGES = {
+    "aiBars": (6, 24), "aiSpeed": (0.5, 2.0), "aiEmoteSecs": (1.0, 10.0), "aiCardSecs": (0, 600), "aiCardMax": (1, 6),
+    "aiEyeSize": (0.7, 1.5), "aiHoldMs": (100, 1000),
+    "launcherWidth": (360, 800), "wallDuration": (0.2, 4.0),
+    "idleDim": (0, 86400), "idleLock": (0, 86400), "idleDpms": (0, 86400), "idleSuspend": (0, 86400),
+    "toastSeconds": (1.0, 15.0), "nightTemp": (1000, 6500), "opacity": (0.3, 1.0), "soundVolume": (0.0, 1.0), "lockBlur": (0.0, 1.0), "lockDim": (0.0, 0.6),
+    "lockClockSize": (0.5, 1.6), "lockClockStretch": (0.8, 2.0), "lockClockWeight": (100, 900), "lockClockGlass": (0.1, 1.0), "lockClockRefract": (0.0, 1.0), "lockClockY": (-0.1, 0.2),
+}
+PAGES = ["home", "controls", "notifs"]
+
+def load():
+    try:
+        with open(CFG) as f: return json.load(f)
+    except Exception: return {}
+
+def save(d):
+    os.makedirs(os.path.dirname(CFG), exist_ok=True)
+    with open(CFG, "w") as f: json.dump(d, f, indent=2)
+
+def conv(key, val):
+    t = SCHEMA[key][0]
+    if t == "bool":
+        if val.lower() in ("1", "true", "on", "yes"): return True
+        if val.lower() in ("0", "false", "off", "no"): return False
+        raise ValueError(f"{key}: expected on/off")
+    v = {"int": int, "float": float, "str": str}[t](val)
+    if key in CHOICES and v not in CHOICES[key]: raise ValueError(f"{key}: expected one of {' | '.join(CHOICES[key])}")
+    if key in ("nightStart", "nightEnd"):
+        import re
+        if not re.fullmatch(r"([01]?\d|2[0-3]):[0-5]\d", v): raise ValueError(f"{key}: expected HH:MM")
+    if key in RANGES: v = max(RANGES[key][0], min(RANGES[key][1], v))
+    return v
+
+# settings app metadata: key -> (category, label, min, max, step); only listed keys are shown. Order = display order.
+UI = {
+    "aiActions": ("ddai", "Computer control", 0, 0, 0),
+    "aiUserName": ("ddai", "Your name", 0, 0, 0), "aiIdle": ("ddai", "Resting notch", 0, 0, 0), "aiViz": ("ddai", "Voice visualiser", 0, 0, 0),
+    "aiVizColor": ("ddai", "Visualiser colour", 0, 0, 0), "aiBars": ("ddai", "Visualiser bars", 6, 24, 1), "aiPanel": ("ddai", "Panel size", 0, 0, 0),
+    "aiSpeed": ("ddai", "Animation speed", 0.5, 2.0, 0.1),
+    "aiEmotes": ("ddai", "Face expressions", 0, 0, 0), "aiEmoteSecs": ("ddai", "Expression time (s)", 1, 10, 0.5),
+    "aiCards": ("ddai", "Explanation cards", 0, 0, 0), "aiCardSecs": ("ddai", "Card lifetime (s, 0 = stay)", 0, 600, 10), "aiCardMax": ("ddai", "Cards at once", 1, 6, 1),
+    "aiName": ("ddai", "Name", 0, 0, 0), "aiGender": ("ddai", "Gender", 0, 0, 0), "aiVoice": ("ddai", "Voice", 0, 0, 0), "aiSpeak": ("ddai", "Speak answers", 0, 0, 0),
+    "aiEyeStyle": ("ddai", "Eye shape", 0, 0, 0), "aiEyeColor": ("ddai", "Eye colour", 0, 0, 0), "aiEyeSize": ("ddai", "Eye size", 0.7, 1.5, 0.05), "aiLashes": ("ddai", "Eyelashes", 0, 0, 0),
+    "aiHoldMs": ("ddai", "Hold time (ms)", 100, 1000, 50),
+    "accent": ("Notch", "Accent colour", 0, 0, 0), "idleWidth": ("Notch", "Idle width", 80, 240, 2), "idleHeight": ("Notch", "Idle height", 22, 44, 1),
+    "openWidth": ("Notch", "Open width", 360, 800, 10), "openHeight": ("Notch", "Open height", 200, 500, 10),
+    "topGap": ("Notch", "Gap from top edge", 0, 40, 1), "closeDelay": ("Notch", "Close delay (ms)", 0, 1000, 10),
+    "notchScreen": ("Notch", "Monitors", 0, 0, 0),
+    "liveActivities": ("Notch", "Live activities", 0, 0, 0), "liveWorkspace": ("Notch", "  workspace switch", 0, 0, 0), "liveMusic": ("Notch", "  track change", 0, 0, 0),
+    "liveCharger": ("Notch", "  charger", 0, 0, 0), "liveRecording": ("Notch", "  recording", 0, 0, 0),
+    "toastSeconds": ("Notch", "Toast duration (s)", 1, 15, 0.5), "dndDefault": ("Notch", "Do not disturb at start", 0, 0, 0),
+    "lockStyle": ("Lock screen", "Design", 0, 0, 0),
+    "lockClockSize": ("Lock clock", "Size", 0.5, 1.6, 0.05), "lockClockStretch": ("Lock clock", "Height (tall digits)", 0.8, 2.0, 0.05),
+    "lockClockWeight": ("Lock clock", "Thickness", 100, 900, 100), "lockClockGlass": ("Lock clock", "Glass fill", 0.1, 1.0, 0.05),
+    "lockClockRefract": ("Lock clock", "Refraction", 0, 1, 0.05), "lockClockY": ("Lock clock", "Vertical position", -0.1, 0.2, 0.01),
+    "lockBlur": ("Lock screen", "Wallpaper blur", 0, 1, 0.05), "lockDim": ("Lock screen", "Wallpaper dim", 0, 0.6, 0.02),
+    "lockDate": ("Lock screen", "Show date", 0, 0, 0), "lockGreeting": ("Lock screen", "Greeting", 0, 0, 0), "lockHint": ("Lock screen", "'Type to unlock' hint", 0, 0, 0),
+    "lockSatellites": ("Lock screen", "Music / notification pills", 0, 0, 0), "lockCaps": ("Lock screen", "Caps Lock warning", 0, 0, 0), "lockQuote": ("Lock screen", "Bottom quote", 0, 0, 0), "lockMusic": ("Lock screen", "Show playing song", 0, 0, 0), "lockLyrics": ("Lock screen", "Lyrics (lrclib.net)", 0, 0, 0), "lockMessage": ("Lock screen", "Custom message", 0, 0, 0),
+    "launcherPreset": ("Launcher", "Preset", 0, 0, 0), "launcherStyle": ("Launcher", "Style", 0, 0, 0), "launcherAnim": ("Launcher", "Open animation", 0, 0, 0), "launcherWidth": ("Launcher", "Width", 360, 800, 10),
+    "wallTransition": ("Launcher", "Wallpaper change effect", 0, 0, 0), "wallDuration": ("Launcher", "  effect duration (s)", 0.2, 4, 0.1), "search": ("Launcher", "Web search URL", 0, 0, 0), "terminal": ("Launcher", "Terminal", 0, 0, 0),
+    "idleDim": ("Power & idle", "Dim after (s)", 0, 3600, 30), "idleLock": ("Power & idle", "Lock after (s)", 0, 3600, 30),
+    "idleDpms": ("Power & idle", "Display off after (s)", 0, 3600, 30), "idleSuspend": ("Power & idle", "Suspend after (s)", 0, 7200, 60),
+    "nightAuto": ("Power & idle", "Night light schedule", 0, 0, 0), "nightTemp": ("Power & idle", "Night light temperature (K)", 1000, 6500, 100),
+    "nightStart": ("Power & idle", "Night light on at", 0, 0, 0), "nightEnd": ("Power & idle", "Night light off at", 0, 0, 0),
+    "clock24": ("System", "24-hour clock", 0, 0, 0), "seconds": ("System", "Show seconds", 0, 0, 0), "animations": ("System", "Animations", 0, 0, 0),
+    "sounds": ("System", "System sounds", 0, 0, 0), "soundVolume": ("System", "Sound volume", 0, 1, 0.05),
+    "invertScroll": ("System", "Invert scroll / swipe", 0, 0, 0), "swipeDistance": ("System", "Swipe distance (px)", 40, 300, 5),
+    "notifications": ("System", "ddglass owns notifications", 0, 0, 0), "automount": ("System", "Auto-mount drives", 0, 0, 0),
+    "recAudio": ("System", "Recording audio", 0, 0, 0), "wallDir": ("System", "Wallpaper folder", 0, 0, 0),
+}
+COLOR_KEYS = ("accent", "aiEyeColor", "aiVizColor")
+GROUPS = {"Notch": {"accent": "Look", "idleWidth": "Size", "idleHeight": "Size", "openWidth": "Size", "openHeight": "Size", "topGap": "Size", "closeDelay": "Behaviour",
+                     "notchScreen": "Behaviour", "liveActivities": "Live activities", "liveWorkspace": "Live activities", "liveMusic": "Live activities", "liveCharger": "Live activities",
+                     "liveRecording": "Live activities", "toastSeconds": "Notifications", "dndDefault": "Notifications"}}
+# shown under "Advanced" in the settings app
+ADV = {"aiHoldMs", "closeDelay", "topGap", "lockCaps", "lockMessage", "lockGreeting", "swipeDistance", "notifications", "automount", "recAudio", "wallDir", "search", "terminal", "nightStart", "nightEnd", "seconds"}
+TR = {
+    "aiActions": "Asistan dosyalarla çalışabilir, tarayıcıyı ve ekranı kullanabilir. Root gerektiren işleri yapmaz; silme, üzerine yazma, mail gönderme gibi işlerden önce sorar.",
+    "aiUserName": "Asistanın sana nasıl seslendiği.", "aiIdle": "eyes: bekleme hâlinde yalnızca gözler görünür. clock: eskisi gibi saat.",
+    "aiViz": "Konuşurken sesinin görseli: bars, dots, wave veya off.", "aiVizColor": "Ses görselinin rengi.", "aiBars": "Görseldeki çubuk sayısı.",
+    "aiEmotes": "Aferin dediğinde yıldız gözler, güzel bir şeyde kalp, üzülünce yaşlı göz gibi yüz ifadeleri.", "aiEmoteSecs": "İfadenin ekranda kalma süresi.",
+    "aiCards": "Bir şeyi anlatırken ekranda geçici tablo, zaman çizelgesi, akış şeması, grafik, fotoğraf kartları çizer.", "aiCardSecs": "Anlatım ve konuşma bitince kartlar bu kadar saniye sonra kapanır (0 = sen kapatana kadar).", "aiCardMax": "Ekranda aynı anda en fazla kaç kart.",
+    "aiPanel": "Dinleme paneli boyutu: compact, normal, large.", "aiSpeed": "Açılıp kapanma animasyonlarının hızı.",
+    "aiName": "Asistanın adı. Sana kendini bu adla tanıtır, adıyla seslenebilirsin.",
+    "aiGender": "Kız veya erkek: varsayılan sesi ve kendinden bahsederken kullandığı hâli (Türkçede 'yaptım' gibi) belirler.",
+    "aiVoice": "Gemini sesi. auto = cinsiyete göre. Denemek için: ddai say 'Merhaba'.",
+    "aiSpeak": "Cevabı sesli de oku.", "aiHoldMs": "Tuşu bu kadar basılı tutunca dinlemeye başlar. Kısa basışlar (Ctrl+C gibi) sayılmaz.",
+    "aiEyeStyle": "Gözlerin şekli: pill, round, soft veya sleepy.", "aiEyeColor": "Gözlerin rengi.", "aiEyeSize": "Gözlerin büyüklüğü.", "aiLashes": "Kirpikler (yalnızca kız seçiliyken görünür).",
+    "accent": "Vurgu rengi: kaydırıcı, anahtar ve seçili öğeler.", "idleWidth": "Notch'un boştaki genişliği.", "idleHeight": "Notch'un boştaki yüksekliği.",
+    "openWidth": "Notch açıldığında genişlik.", "openHeight": "Notch açıldığında yükseklik.", "topGap": "Notch ile ekranın üst kenarı arası boşluk. 0 = kenara yapışık.",
+    "closeDelay": "Fare çıkınca notch'un kapanma gecikmesi (ms).", "notchScreen": "Notch hangi ekranlarda görünsün: ana ekran veya hepsi.",
+    "liveActivities": "Notch'a dokunmadan çalışma alanı, müzik ve şarj değişimlerini gösterir.", "liveWorkspace": "Çalışma alanı değişince notch'ta göster.",
+    "liveMusic": "Şarkı değişince notch'ta göster.", "liveCharger": "Şarj takılıp çıkarılınca göster.", "liveRecording": "Kayıt sırasında kırmızı nokta ve süreyi göster.",
+    "toastSeconds": "Bildirimin notch'ta kalma süresi.", "dndDefault": "Açılışta Rahatsız Etme modu açık başlasın.",
+    "lockClockSize": "Kilit ekranı saatinin boyutu.", "lockClockStretch": "Saati aşağı doğru uzat (iOS 26 uzun rakamlar). 1 = normal.",
+    "lockClockWeight": "Rakamların kalınlığı: ince (100) ... kalın (900).", "lockClockGlass": "Cam rakamların ne kadar dolu/opak olduğu. Düşük = daha saydam.",
+    "lockClockRefract": "Rakamların arkasındaki duvar kâğıdını ne kadar kırdığı (cam etkisi). 0 = kırılma yok.", "lockClockY": "Saati yukarı/aşağı kaydır.",
+    "lockStyle": "Kilit ekranı tasarımı: notch, minimal, pill veya glass (iOS 26 tarzı cam saat + widget'lar).",
+    "lockBlur": "Kilit ekranında duvar kâğıdı bulanıklığı.", "lockDim": "Duvar kâğıdını ne kadar karartacağı.", "lockDate": "Tarihi göster.",
+    "lockGreeting": "Karşılama satırını göster.", "lockHint": "'Parolanı yaz' ipucunu göster.",
+    "lockSatellites": "Çalan müzik, bildirim ve pil kapsülleri (glass tasarımda widget'lar kullanılır).", "lockCaps": "Parola yazarken Caps Lock uyarısı.",
+    "lockMessage": "Karşılama yerine özel yazı. Boş = karşılama.", "launcherStyle": "Başlatıcı tasarımı: fog, drop veya classic.",
+    "search": "Web araması adresi (q= ile bitmeli).", "terminal": "Başlatıcının kullandığı terminal.",
+    "idleDim": "Boşta kalınca ekranı karartma süresi (sn). 0 = hiç.", "idleLock": "Boşta kalınca ekranı kilitleme süresi (sn). 0 = hiç.",
+    "idleDpms": "Boşta kalınca ekranı kapatma süresi (sn). 0 = hiç.", "idleSuspend": "Boşta kalınca uyku süresi (sn). 0 = hiç.",
+    "nightAuto": "Gece ışığı saat aralığına göre kendiliğinden açılsın.", "nightTemp": "Gece ışığı renk sıcaklığı (K). Düşük = daha sıcak.",
+    "nightStart": "Gece ışığının açılacağı saat (SS:DD).", "nightEnd": "Gece ışığının kapanacağı saat (SS:DD).",
+    "clock24": "24 saat biçimi.", "seconds": "Notch saatinde saniyeyi göster.", "animations": "Tüm arayüz animasyonları.",
+    "sounds": "Sistem sesleri (bildirim, şarj, kilit açma).", "soundVolume": "Sistem sesi seviyesi.", "invertScroll": "Sayfa değiştirirken kaydırma yönünü ters çevirir.",
+    "swipeDistance": "Dokunmatik yüzeyde bir sayfa için gereken kaydırma mesafesi. Düşük = daha hassas.", "notifications": "Bildirimleri ddglass yönetsin (dunst durdurulur).",
+    "automount": "Takılan USB bellekleri otomatik bağla ve haber ver.", "recAudio": "Ekran kaydı sesi: none, output, mic veya both.", "wallDir": "Duvar kâğıdı klasörü.",
+    "weatherCity": "Hava durumu için şehir adı (örn. Ankara). Boş = kapalı. Open-Meteo'ya yalnızca şehir adı gider.", "weatherUnit": "Sıcaklık birimi: C veya F.",
+    "lockWidgetWeather": "Kilit ekranında hava durumu kartı (şehir ayarlanmalı).", "lockWidgetBattery": "Kilit ekranında pil kartı.",
+    "lockWidgetMedia": "Kilit ekranında çalan müzik kartı.", "lockWidgetCalendar": "Kilit ekranında takvim kartı.", "lockWidgetNotifs": "Kilit ekranında bildirim sayısı kartı.",
+}
+
+def schema_json():
+    d = load(); items = []
+    for k, (cat, label, lo, hi, step) in UI.items():
+        t, default, desc = SCHEMA[k]
+        it = {"key": k, "scope": "shell", "cat": cat, "label": label, "hint": TR.get(k, desc), "adv": k in ADV, "group": GROUPS.get(cat, {}).get(k, cat), "default": default, "value": d.get(k, default), "type": t}
+        if k in COLOR_KEYS: it["type"] = "color"
+        elif k in CHOICES: it["type"] = "choice"; it["choices"] = list(CHOICES[k])
+        elif k == "notchScreen": it["type"] = "choice"; it["choices"] = ["primary", "all"]
+        elif t in ("int", "float"): it.update(min=lo, max=hi, step=step)
+        items.append(it)
+    return {"items": items, "hypridle": bool(__import__("shutil").which("hypridle")), "hyprsunset": bool(__import__("shutil").which("hyprsunset"))}
+
+HYPRIDLE = f"{HOME}/.config/hypr/hypridle.conf"
+def idle_apply(restart=True):
+    """write ~/.config/hypr/hypridle.conf from the idle* settings and restart hypridle (if installed)"""
+    d = load()
+    g = lambda k: int(d.get(k, SCHEMA[k][1]))
+    L = ["# generated by `ddglass idle-apply` - change with: ddglass set idleDim=.. idleLock=.. idleDpms=.. idleSuspend=.. (seconds, 0 = off)",
+         "general {",
+         f"    lock_cmd = pidof hyprlock || {HOME}/.local/bin/ddglass lock",
+         "    before_sleep_cmd = loginctl lock-session",
+         f"    after_sleep_cmd = {HOME}/.local/bin/ddglass-dpms on",
+         "    inhibit_sleep = 3            # hold the suspend until the session is really locked",
+         "    ignore_dbus_inhibit = false  # players / browsers can inhibit idle",
+         "    ignore_systemd_inhibit = false",
+         "}"]
+    def listener(t, on, resume=None):
+        if t <= 0: return
+        L.extend(["listener {", f"    timeout = {t}", f"    on-timeout = {on}"] + ([f"    on-resume = {resume}"] if resume else []) + ["}"])
+    listener(g("idleDim"), "brightnessctl -s set 10%", "brightnessctl -r")
+    listener(g("idleLock"), "loginctl lock-session")
+    listener(g("idleDpms"), f"{HOME}/.local/bin/ddglass-dpms off", f"{HOME}/.local/bin/ddglass-dpms on")
+    listener(g("idleSuspend"), "systemctl suspend")
+    with open(HYPRIDLE, "w") as f: f.write("\n".join(L) + "\n")
+    import shutil
+    if not shutil.which("hypridle"): return False
+    if restart:
+        subprocess.run(["pkill", "-x", "hypridle"], capture_output=True)
+        subprocess.Popen(["hypridle"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    return True
+
+def qs(*a, quiet=False):
+    r = subprocess.run(["qs", "-p", QML, *a], capture_output=True, text=True)
+    if not quiet and (r.stdout or r.stderr): print((r.stdout + r.stderr).strip())
+    return r
+
+def ipc(*a): return qs("ipc", "call", "ddglass", *a)
+def running(): return qs("ipc", "call", "ddglass", "ping", quiet=True).stdout.strip() == "pong"
+
+def cmd_run(args):
+    if running() and "--replace" not in args:
+        print("ddglass already running"); return
+    if "--replace" in args:
+        qs("kill", quiet=True)
+        import time
+        for _ in range(20):   # wait for the old instance to go, else `qs -n` refuses to start
+            if not running(): break
+            time.sleep(0.1)
+    if load().get("notifications", True):
+        subprocess.run(["systemctl", "--user", "stop", "dunst"], capture_output=True)
+    env = dict(os.environ, MALLOC_ARENA_MAX="2", MALLOC_TRIM_THRESHOLD_="131072", MALLOC_TOP_PAD_="0")   # lean heap: few arenas, give freed pages back
+    subprocess.Popen(["qs", "-d", "-n", "-p", QML], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
+    print("ddglass started")
+
+def cmd_stop(_): qs("kill", quiet=True); print("ddglass stopped")
+def cmd_restart(_):
+    cmd_stop(_); import time; time.sleep(0.6); cmd_run([])
+def cmd_status(_): print("running" if running() else "stopped")
+
+def cmd_set(args):
+    d = load()
+    args = sorted(args, key=lambda a: a.split("=", 1)[0] != "launcherPreset")   # preset first, explicit keys override it
+    for a in args:
+        if "=" not in a: sys.exit("usage: ddglass set key=value ...")
+        if a.startswith("launcherPreset=") and a.split("=", 1)[1] in PRESETS:
+            d.update(PRESETS[a.split("=", 1)[1]])
+        k, v = a.split("=", 1)
+        if k not in SCHEMA: sys.exit(f"unknown key '{k}' (see: ddglass list)")
+        try: d[k] = conv(k, v)
+        except ValueError as e: sys.exit(str(e))
+        print(f"{k} = {d[k]}")
+    save(d)
+    keys = [a.split("=", 1)[0] for a in args]
+    if any(k.startswith("idle") for k in keys): idle_apply()
+    if any(k.startswith("night") for k in keys): subprocess.run([f"{HOME}/.local/bin/ddglass-night", "apply"], capture_output=True)
+
+def cmd_get(args):
+    d = load()
+    for k in (args or SCHEMA):
+        if k not in SCHEMA: sys.exit(f"unknown key '{k}'")
+        print(f"{k} = {d.get(k, SCHEMA[k][1])}")
+
+def cmd_list(_):
+    d = load()
+    for k, (t, default, desc) in SCHEMA.items():
+        print(f"{k:14} {str(d.get(k, default)):28} {t:6} {desc}" + ("  *" if k in d else ""))
+    print("\n* = overridden (default via `ddglass reset <key>`)")
+
+def cmd_reset(args):
+    d = load()
+    for k in (args or list(d)): d.pop(k, None)
+    save(d); print("reset")
+
+def cmd_island(a):
+    if not a or a[0] == "open": ipc("open")
+    elif a[0] == "close": ipc("close")
+    elif a[0] == "toggle": ipc("toggle")
+    elif a[0] == "page" and len(a) > 1:
+        n = PAGES.index(a[1]) if a[1] in PAGES else int(a[1])
+        ipc("page", str(n))
+    else: sys.exit("usage: ddglass island open|close|toggle|page <0-6|" + "|".join(PAGES) + ">")
+
+def cmd_launcher(a): ipc("launcher", " ".join(a))
+def cmd_wallpaper(_): ipc("wallpaper")
+def cmd_power(_): ipc("power")
+def cmd_media(_): ipc("media")
+def cmd_lock(_):
+    if running(): ipc("lockscreen")
+    else: os.execvp("hyprlock", ["hyprlock"])
+def cmd_lockdemo(_): ipc("lockdemo")
+def cmd_osd(a):
+    kind = a[0] if a else "bright"
+    if kind == "bright":
+        import time; time.sleep(0.05)
+    ipc("osd", kind)
+
+def cmd_shot(a): os.execv(f"{HOME}/.local/bin/ddglass-shot", ["ddglass-shot"] + (a or ["region"]))
+def cmd_rec(a): os.execv(f"{HOME}/.local/bin/ddglass-rec", ["ddglass-rec"] + (a or ["toggle"]))
+def cmd_night(a): os.execv(f"{HOME}/.local/bin/ddglass-night", ["ddglass-night"] + (a or ["toggle"]))
+def cmd_audio(_): ipc("sheet", "audio")
+def cmd_schema_json(_): print(json.dumps(schema_json()))
+def cmd_settings(_):
+    if not running(): sys.exit("ddglass is not running")
+    ipc("settings")
+def cmd_idle_apply(_):
+    ok = idle_apply()
+    print(f"wrote {HYPRIDLE}" + ("" if ok else "  (hypridle is not installed: sudo pacman -S hypridle)"))
+
+def cmd_log(_):
+    r = subprocess.run(["qs", "-p", QML, "log", "-t", "80"], capture_output=True, text=True)
+    print(r.stdout or r.stderr)
+
+CMDS = {
+    "run": (cmd_run, "start the shell (--replace to restart)"),
+    "stop": (cmd_stop, "stop the shell"),
+    "restart": (cmd_restart, "restart the shell"),
+    "status": (cmd_status, "running / stopped"),
+    "island": (cmd_island, "island open | close | toggle | page <n|name>"),
+    "launcher": (cmd_launcher, "toggle the launcher page (optional query)"),
+    "wallpaper": (cmd_wallpaper, "toggle the wallpaper page"),
+    "power": (cmd_power, "toggle the power page"),
+    "media": (cmd_media, "toggle the media page"),
+    "lock": (cmd_lock, "lock the screen"),
+    "lockdemo": (cmd_lockdemo, "preview the lock screen in a window (Esc to leave)"),
+    "osd": (cmd_osd, "show the brightness bar in the island after an external change"),
+    "shot": (cmd_shot, "screenshot: region | freeze | window | full [--edit]"),
+    "rec": (cmd_rec, "screen recording: toggle | start | stop | status [--mic] [--region]"),
+    "night": (cmd_night, "night light: toggle | on | off | status | apply"),
+    "settings": (cmd_settings, "open / close the settings app (SUPER+O)"),
+    "schema-json": (cmd_schema_json, "settings schema + values as JSON (used by the settings app)"),
+    "audio": (cmd_audio, "open the sound sheet (outputs, inputs, per-app volume)"),
+    "idle-apply": (cmd_idle_apply, "regenerate hypridle.conf from the idle* settings and restart hypridle"),
+    "set": (cmd_set, "set key=value [key=value ...]"),
+    "get": (cmd_get, "show setting(s)"),
+    "list": (cmd_list, "list all settings"),
+    "reset": (cmd_reset, "reset setting(s) (all if none given)"),
+    "log": (cmd_log, "recent shell log"),
+}
+
+def main():
+    a = sys.argv[1:]
+    if not a or a[0] in ("-h", "--help", "help"):
+        print("ddglass - hover-to-grow Dynamic Island desktop\n")
+        for k, (_, h) in CMDS.items(): print(f"  {k:10} {h}")
+        return
+    if a[0] not in CMDS: sys.exit(f"unknown command '{a[0]}' (ddglass help)")
+    CMDS[a[0]][0](a[1:])
+
+main()

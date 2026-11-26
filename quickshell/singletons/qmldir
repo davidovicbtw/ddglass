@@ -1,0 +1,17 @@
+singleton Config Config.qml
+singleton Theme Theme.qml
+singleton Ui Ui.qml
+singleton Audio Audio.qml
+singleton Brightness Brightness.qml
+singleton Sys Sys.qml
+singleton Notifs Notifs.qml
+singleton Sounds Sounds.qml
+singleton Net Net.qml
+singleton Rec Rec.qml
+singleton Night Night.qml
+singleton Drives Drives.qml
+singleton Weather Weather.qml
+singleton Lyrics Lyrics.qml
+singleton Ai Ai.qml
+singleton AiData AiData.qml
+singleton Jarvis Jarvis.qml

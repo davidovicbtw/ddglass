@@ -1,0 +1,58 @@
+#!/bin/sh
+# ddglass-shot <region|freeze|window|full> [--edit]
+#   region  drag a region on the live screen
+#   freeze  freeze the screen first (hyprpicker), then drag a region
+#   window  click a window (visible workspaces), screen frozen while picking
+#   full    the focused monitor
+# Saves to ~/Pictures/Screenshots, copies to the clipboard, toasts with a thumbnail.
+# --edit opens the result in swappy for annotation.
+MODE="${1:-region}"
+EDIT=""
+[ "$2" = "--edit" ] && EDIT=1
+DIR="$HOME/Pictures/Screenshots"
+F="$DIR/shot-$(date +%Y%m%d-%H%M%S).png"
+mkdir -p "$DIR"
+
+pgrep -x slurp >/dev/null && exit 0   # a selection is already in progress
+
+freeze_on() { hyprpicker -r -z >/dev/null 2>&1 & HP=$!; sleep 0.2; }
+freeze_off() { [ -n "$HP" ] && kill "$HP" 2>/dev/null; HP=""; }
+trap freeze_off EXIT
+
+case "$MODE" in
+    full)
+        MON=$(hyprctl monitors -j | python3 -c 'import sys,json; print(next(m["name"] for m in json.load(sys.stdin) if m.get("focused")))')
+        grim -o "$MON" "$F" || exit 1
+        ;;
+    region)
+        G=$(slurp -d) || exit 0
+        grim -g "$G" "$F" || exit 1
+        ;;
+    freeze)
+        freeze_on
+        G=$(slurp -d) || exit 0
+        grim -g "$G" "$F" || exit 1   # hyprpicker is still up, so this grabs the frozen frame
+        freeze_off
+        ;;
+    window)
+        BOXES=$(hyprctl clients -j | python3 -c '
+import sys, json, subprocess
+vis = {m["activeWorkspace"]["id"] for m in json.loads(subprocess.run(["hyprctl", "monitors", "-j"], capture_output=True, text=True).stdout)}
+for c in json.load(sys.stdin):
+    if c["workspace"]["id"] in vis and c.get("mapped", True) and not c.get("hidden"):
+        print("%d,%d %dx%d" % (c["at"][0], c["at"][1], c["size"][0], c["size"][1]))')
+        [ -n "$BOXES" ] || exit 0
+        freeze_on
+        G=$(printf '%s\n' "$BOXES" | slurp -r) || exit 0
+        grim -g "$G" "$F" || exit 1
+        freeze_off
+        ;;
+    *) echo "usage: ddglass-shot <region|freeze|window|full> [--edit]" >&2; exit 2 ;;
+esac
+
+wl-copy --type image/png < "$F"
+if [ -n "$EDIT" ] && command -v swappy >/dev/null; then
+    swappy -f "$F" -o "$F"
+    wl-copy --type image/png < "$F"
+fi
+notify-send -a Screenshot -i "$F" "Screenshot copied" "$(basename "$F")"
